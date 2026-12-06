@@ -66,6 +66,15 @@ class AudioReader:
         self.crypto_errors: int = 0
         self.key_resyncs: int = 0
         self.dave_failures: int = 0
+        # DAVE (E2EE) packet outcomes from PacketDecoder._process_packet:
+        # ok = decrypted, dropped = decrypt raised, skipped = not
+        # attempted (session not ready / sender unknown / passthrough
+        # disallowed — the packet is dropped rather than Opus-decoded
+        # into noise). Surfaced in health() so a deaf session is
+        # diagnosable without a packet capture.
+        self.dave_ok: int = 0
+        self.dave_dropped: int = 0
+        self.dave_skipped: int = 0
         self.last_decrypt_ok: float = 0.0
         self._crypto_log_at: float = 0.0
         self._crypto_log_pending: int = 0
@@ -131,6 +140,9 @@ class AudioReader:
             'crypto_errors': self.crypto_errors,
             'key_resyncs': self.key_resyncs,
             'dave_failures': self.dave_failures,
+            'dave_ok': self.dave_ok,
+            'dave_dropped': self.dave_dropped,
+            'dave_skipped': self.dave_skipped,
             'last_decrypt_ok_age': (time.monotonic() - self.last_decrypt_ok) if self.last_decrypt_ok else None,
         }
 

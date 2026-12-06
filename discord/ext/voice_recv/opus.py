@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 from typing import TYPE_CHECKING, Final
 
@@ -69,6 +70,11 @@ class PacketDecoder:
 
         self._last_seq: int = -1
         self._last_ts: int = -1
+
+        # Throttle for the DAVE drop/skip summary line (see
+        # _maybe_log_dave): undecryptable packets arrive at ~50/s while
+        # a session establishes and must not flood the log.
+        self._dave_log_at: float = 0.0
 
     @property
     def sink(self) -> AudioSink:
@@ -151,16 +157,55 @@ class PacketDecoder:
             self._cached_id = self.sink.voice_client._get_id_from_ssrc(self.ssrc)  # type: ignore
             member = self._get_cached_member()
 
-        if has_dave and not packet.is_silence() and packet.decrypted_data is not None and self.vc._connection.dave_session is not None and self.vc._connection.dave_session.ready:
-            try:
-                packet.decrypted_data = self.vc._connection.dave_session.decrypt(member.id, MediaType.audio,
-                                                                                bytes(
-                                                                                    packet.decrypted_data))  # type: ignore
-            except Exception:
-                # counted so callers can tell a dead DAVE session from silence
-                reader = getattr(self.router, 'reader', None)
-                if reader is not None and hasattr(reader, 'dave_failures'):
-                    reader.dave_failures += 1
+        # DAVE (E2EE) handling — davey USAGE.md decrypt gating. The
+        # session only becomes ready after prepare_transition (driven
+        # by the caller's transition hook; discord.py 2.7.1 never calls
+        # it), so `ready` is False for the whole handshake window.
+        # Packets in that window are still DAVE-encrypted on the wire:
+        # Opus "decoding" them yields loud noise, not silence, so they
+        # must be dropped here and never passed on as PCM. Likewise a
+        # packet whose sender we cannot identify cannot be decrypted
+        # (decrypt needs the sender's user id) and is dropped, not
+        # failed — and decrypt is never called with a None member
+        # (previously `member.id` raised AttributeError, dropping the
+        # packet while inflating dave_failures).
+        session = getattr(self.vc._connection, 'dave_session', None)
+        if (
+            has_dave
+            and packet
+            and not packet.is_silence()
+            and packet.decrypted_data
+            and session is not None
+            and getattr(self.vc._connection, 'dave_protocol_version', 0)
+        ):
+            user_id = self._cached_id
+            if user_id is None:
+                self._count_dave('dave_skipped')
+                self._maybe_log_dave()
+                self._last_seq = packet.sequence
+                self._last_ts = packet.timestamp
+                return VoiceData(packet, None, pcm=b'')
+            if self._dave_can_decrypt(session, user_id):
+                try:
+                    packet.decrypted_data = session.decrypt(user_id, MediaType.audio,
+                                                            bytes(packet.decrypted_data))
+                except Exception:
+                    # counted so callers can tell a dead DAVE session from silence
+                    reader = getattr(self.router, 'reader', None)
+                    if reader is not None and hasattr(reader, 'dave_failures'):
+                        reader.dave_failures += 1
+                    self._count_dave('dave_dropped')
+                    self._maybe_log_dave()
+                    self._last_seq = packet.sequence
+                    self._last_ts = packet.timestamp
+                    return VoiceData(packet, None, pcm=b'')
+                self._count_dave('dave_ok')
+            else:
+                # Session not ready, or this sender may not pass
+                # through: the payload is still DAVE-encrypted, so
+                # decoding it as Opus would emit noise. Drop it.
+                self._count_dave('dave_skipped')
+                self._maybe_log_dave()
                 self._last_seq = packet.sequence
                 self._last_ts = packet.timestamp
                 return VoiceData(packet, None, pcm=b'')
@@ -173,6 +218,50 @@ class PacketDecoder:
         self._last_ts = packet.timestamp
 
         return data
+
+    def _dave_can_decrypt(self, session, user_id: int) -> bool:
+        """davey USAGE.md decrypt gating: the session must be ready,
+        and either the call itself is E2EE-ready or this sender is
+        allowed to pass unencrypted frames through (late packets
+        across a downgrade/upgrade). Never raises."""
+        if not getattr(session, 'ready', False):
+            return False
+        conn = self.vc._connection
+        dave_ready = (
+            getattr(conn, 'dave_protocol_version', 0) != 0
+            and not getattr(conn, 'dave_downgraded', False)
+            and getattr(session, 'ready', False)
+        )
+        if dave_ready:
+            return True
+        try:
+            return bool(session.can_passthrough(user_id))
+        except Exception:
+            return False
+
+    def _count_dave(self, name: str) -> None:
+        reader = getattr(self.router, 'reader', None)
+        if reader is not None and hasattr(reader, name):
+            setattr(reader, name, getattr(reader, name, 0) + 1)
+
+    def _maybe_log_dave(self) -> None:
+        # One summary line per 10 s at most: undecryptable packets
+        # arrive at ~50/s while a session establishes, and must not
+        # flood the log — but silence would hide a dead session.
+        reader = getattr(self.router, 'reader', None)
+        if reader is None:
+            return
+        now = time.monotonic()
+        if now - self._dave_log_at < 10.0:
+            return
+        self._dave_log_at = now
+        log.warning(
+            "DAVE packets dropped/skipped (ok=%s dropped=%s skipped=%s failures=%s)",
+            getattr(reader, 'dave_ok', 0),
+            getattr(reader, 'dave_dropped', 0),
+            getattr(reader, 'dave_skipped', 0),
+            getattr(reader, 'dave_failures', 0),
+        )
 
     def _decode_packet(self, packet: AudioPacket) -> Tuple[AudioPacket, bytes]:
         assert self._decoder is not None
