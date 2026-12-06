@@ -9,7 +9,7 @@ import threading
 from collections import deque
 
 from .utils import MultiDataEvent
-from .opus import PacketDecoder
+from .opus import PacketDecoder, VoiceData
 
 from typing import TYPE_CHECKING
 
@@ -37,6 +37,18 @@ class PacketRouter(threading.Thread):
         self._lock: threading.RLock = threading.RLock()
         self._end_thread: threading.Event = threading.Event()
         self._dropped_ssrcs: deque[int] = deque(maxlen=16)
+        # Unknown-SSRC hold (7 Dec 2026, item 5a): decoded frames
+        # whose SSRC is not yet mapped to a user (the voice-state
+        # update carrying the SSRC arrives after the first audio
+        # packets at session start, ~8 frames / ~160 ms). They used
+        # to be dropped in _do_run, clipping the leading name off
+        # Ben's first sentence ("NeonOtter, ..."). Hold up to 10
+        # frames (~200 ms) and flush them to the speaker once the
+        # SSRC maps; unmapped frames are evicted by newer ones.
+        # Only frames with real PCM are held — a DAVE packet whose
+        # sender is unknown is undecryptable and arrives with empty
+        # PCM, so it is never buffered (decoding it would be noise).
+        self._unknown_buffer: deque[VoiceData] = deque(maxlen=10)
 
     def feed_rtp(self, packet: RTPPacket) -> None:
         # TODO: stale packet check
@@ -77,6 +89,62 @@ class PacketRouter(threading.Thread):
             if decoder is not None:
                 decoder.set_user_id(user_id)
 
+            # A mapping just arrived: flush any held frames from
+            # this SSRC to their speaker now (7 Dec 2026, item 5a).
+            self._flush_unknown(ssrc, user_id)
+
+    def _resolve_user(self, user_id: int):
+        """The User for a user id, or None (same lookup the decoder
+        uses: guild member first, then the client's user cache)."""
+        vc = self.sink.voice_client
+        if vc is None:
+            return None
+        guild = getattr(vc, "guild", None)
+        member = guild.get_member(user_id) if guild is not None else None
+        if member is not None:
+            return member
+        client = getattr(vc, "client", None)
+        return client.get_user(user_id) if client is not None else None
+
+    def _flush_unknown(self, ssrc: int, user_id: int | None = None,
+                       source=None) -> None:
+        """Write held unknown-SSRC frames from `ssrc` to the sink,
+        attributed to `source` (or resolved from `user_id`), in
+        arrival order. Called with the router lock held."""
+        if not self._unknown_buffer:
+            return
+        remaining = deque(maxlen=10)
+        flushed = 0
+        for item in self._unknown_buffer:
+            if getattr(item.packet, "ssrc", None) == ssrc:
+                if source is None and user_id is not None:
+                    source = self._resolve_user(user_id)
+                if source is not None:
+                    item.source = source
+                    self.sink.write(source, item)
+                    flushed += 1
+                    continue
+            remaining.append(item)
+        self._unknown_buffer = remaining
+        if flushed:
+            log.debug("Flushed %d held frame(s) for newly mapped ssrc %s",
+                      flushed, ssrc)
+
+    def _route_data(self, data: VoiceData) -> None:
+        """One decoded frame: write it to the sink, or hold it
+        briefly when its SSRC is not yet mapped (7 Dec 2026, item
+        5a — see _unknown_buffer). Called with the router lock
+        held. Extracted from _do_run so it is unit-testable."""
+        if data.source is not None:
+            # A known speaker: flush any held frames from the same
+            # SSRC first, so the held onset plays before the frame
+            # that follows it.
+            self._flush_unknown(getattr(data.packet, "ssrc", None),
+                                source=data.source)
+            self.sink.write(data.source, data)
+        elif data.pcm:
+            self._unknown_buffer.append(data)
+
     def destroy_decoder(self, ssrc: int) -> None:
         with self._lock:
             decoder = self.decoders.pop(ssrc, None)
@@ -91,6 +159,7 @@ class PacketRouter(threading.Thread):
 
     def stop(self) -> None:
         self._end_thread.set()
+        self._unknown_buffer.clear()
         self.waiter.notify()
 
     def run(self) -> None:
@@ -109,8 +178,8 @@ class PacketRouter(threading.Thread):
             with self._lock:
                 for decoder in self.waiter.items:
                     data = decoder.pop_data()
-                    if data is not None and data.source is not None:
-                        self.sink.write(data.source, data)
+                    if data is not None:
+                        self._route_data(data)
 
 
 class SinkEventRouter(threading.Thread):

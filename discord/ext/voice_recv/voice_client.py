@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import struct
 import time
 import asyncio
 import logging
@@ -41,6 +42,50 @@ class VoiceRecvClient(discord.VoiceClient):
         self._ssrc_to_id: Dict[int, int] = {}
         self._id_to_ssrc: Dict[int, int] = {}
         self._event_listeners: Dict[str, list] = {}
+        # DAVE encrypt fallback (7 Dec 2026): set once the first
+        # unencrypted packet is sent, so the log is not flooded.
+        self._dave_encrypt_fallback_logged: bool = False
+
+    def _get_voice_packet(self, data: bytes):
+        """Build one outbound voice packet, as discord.py 2.7.1's
+        VoiceClient does — except the DAVE encrypt step never kills
+        the audio-player thread. `can_encrypt` flips true at DAVE
+        *prepare* while davey's `encrypt_opus` still raises
+        `ValueError: Failed to encrypt: NotReady` until the
+        transition is *executed*, so the first packets of a session
+        raised out of the parent's `_get_voice_packet` and the
+        player thread died 0.2 s after joining (7 Dec 2026: Jarvis
+        sat in the channel silent for 111 s, 1 packet sent). Here
+        the encrypt is wrapped: on ValueError the packet goes out
+        unencrypted (the documented not-ready behaviour — E2EE
+        receivers drop that one frame, but audio keeps flowing and
+        the next packets encrypt normally). No pre-gate on the
+        davey `ready` flag: `ready` is already True in the window
+        where `encrypt_opus` raises, so only the exception is a
+        reliable signal."""
+        packet = data
+        conn = self._connection
+        dave_session = getattr(conn, "dave_session", None)
+        if dave_session is not None and getattr(conn, "can_encrypt", False):
+            try:
+                packet = dave_session.encrypt_opus(data)
+            except ValueError:
+                if not getattr(self, "_dave_encrypt_fallback_logged",
+                               False):
+                    self._dave_encrypt_fallback_logged = True
+                    log.warning(
+                        "DAVE encrypt not ready — sending voice packet "
+                        "unencrypted (fallback, once per client)")
+                packet = data
+        header = bytearray(12)
+        # Formulate rtp header (same as discord.py's VoiceClient).
+        header[0] = 0x80
+        header[1] = 0x78
+        struct.pack_into('>H', header, 2, self.sequence)
+        struct.pack_into('>I', header, 4, self.timestamp)
+        struct.pack_into('>I', header, 8, self.ssrc)
+        encrypt_packet = getattr(self, '_encrypt_' + self.mode)
+        return encrypt_packet(header, packet)
 
     def create_connection_state(self) -> VoiceConnectionState:
         return VoiceConnectionState(self, hook=hook)
